@@ -1,164 +1,79 @@
-//! SigmaOS-service — CLI over the persistent service-item store.
-//!
-//! Commands:
-//!   service-item add <id> <name> [kind] [detail]
-//!   service-item list
-//!   event add <id> <subject> [detail] [timestamp]
-//!   event list
-//!   stats
-//!
-//! Store location: `--store PATH`, `$SIGMAOS_SERVICE_STORE`, else
-//! `$XDG_STATE_HOME/sigmaos/service.db`.
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! sigmaos-service — systemd service record tool.
 
-use std::path::PathBuf;
+use service as lib;
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
-
-use service::{Event, Service, ServiceItem};
-
-fn fail(msg: impl std::fmt::Display) -> ExitCode {
-    eprintln!("sigmaos-service: {msg}");
-    ExitCode::FAILURE
-}
 
 fn usage() -> ! {
-    eprintln!(
-        "usage: sigmaos-service [--store PATH] <command>\n\
-         \n\
-         commands:\n\
-         \x20 service-item add <id> <name> [kind] [detail]\n\
-         \x20 service-item list\n\
-         \x20 event add <id> <subject> [detail] [timestamp]\n\
-         \x20 event list\n\
-         \x20 stats"
-    );
+    eprintln!("usage: sigmaos-service <cmd> [args]");
+    eprintln!("  list [--all]             list units with state");
+    eprintln!("  show <unit>              detailed record");
+    eprintln!("  summary                  state counts");
     std::process::exit(2);
 }
 
-fn store_path(args: &[String]) -> Result<(PathBuf, Vec<String>), ExitCode> {
-    let mut path = std::env::var("SIGMAOS_SERVICE_STORE")
-        .map(PathBuf::from)
-        .ok()
-        .or_else(|| {
-            std::env::var("XDG_STATE_HOME")
-                .ok()
-                .map(|d| PathBuf::from(d).join("sigmaos/service.db"))
-        })
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .map(|h| PathBuf::from(h).join(".local/state/sigmaos/service.db"))
-        })
-        .unwrap_or_else(|| PathBuf::from("service.db"));
-    let mut rest = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if a == "--store" {
-            match it.next() {
-                Some(p) => path = PathBuf::from(p),
-                None => return Err(fail("--store requires a path")),
-            }
-        } else {
-            rest.push(a.clone());
-        }
-    }
-    Ok((path, rest))
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 2 {
         usage();
     }
-    let (path, rest) = match store_path(&args) {
-        Ok(v) => v,
-        Err(code) => return code,
-    };
-    let mut store = match Service::load_from(&path) {
-        Ok(s) => s,
-        Err(e) => return fail(format!("cannot load {}: {e}", path.display())),
-    };
-    let (cmd, rest) = match rest.split_first() {
-        Some((c, sub)) => (c.as_str(), sub),
-        None => usage(),
-    };
-
-    let mut dirty = false;
-    match cmd {
-        "service-item" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, name) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(n)) => (i.clone(), n.clone()),
-                    _ => usage(),
-                };
-                let kind = rest.get(3).cloned().unwrap_or_else(|| "default".into());
-                let detail = rest.get(4).cloned().unwrap_or_default();
-                match store.add_service_item(ServiceItem {
-                    id,
-                    name,
-                    kind,
-                    detail,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
-                }
+    match args[1].as_str() {
+        "list" => {
+            let all = args.iter().any(|a| a == "--all" || a == "-a");
+            let units = lib::list_units(all);
+            for u in units {
+                println!(
+                    "{:<45} {:<10} {:<8} {}",
+                    u.unit,
+                    u.state().as_str(),
+                    u.sub_state,
+                    u.description
+                );
             }
-            Some("list") => {
-                for it in store.service_items() {
-                    println!("{}\t{}\t{}\t{}", it.id, it.name, it.kind, it.detail);
-                }
+            ExitCode::SUCCESS
+        }
+        "show" if args.len() == 3 => match lib::show(&args[2]) {
+            Some(r) => {
+                println!("unit: {}", r.unit);
+                println!("  description: {}", r.description);
+                println!(
+                    "  state: {} ({}/{})",
+                    r.state().as_str(),
+                    r.active_state,
+                    r.sub_state
+                );
+                println!("  load: {}  file: {}", r.load_state, r.unit_file_state);
+                println!(
+                    "  pid: {}  result: {}  restart: {}",
+                    r.main_pid, r.result, r.restart
+                );
+                println!(
+                    "  memory: {} bytes  cpu: {}ns  tasks: {}",
+                    r.memory_current, r.cpu_usage_nsec, r.tasks_current
+                );
+                println!("  fragment: {}", r.fragment_path);
+                ExitCode::SUCCESS
             }
-            _ => usage(),
+            None => {
+                eprintln!("error: cannot query {}", args[2]);
+                ExitCode::FAILURE
+            }
         },
-        "event" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, subject) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(s)) => (i.clone(), s.clone()),
-                    _ => usage(),
-                };
-                let detail = rest.get(3).cloned().unwrap_or_default();
-                let timestamp = match rest.get(4) {
-                    Some(t) => match t.parse::<u64>() {
-                        Ok(v) => v,
-                        Err(_) => return fail(format!("invalid timestamp: {t}")),
-                    },
-                    None => now(),
-                };
-                match store.add_event(Event {
-                    id,
-                    subject,
-                    detail,
-                    timestamp,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
-                }
+        "summary" => {
+            let units = lib::list_units(true);
+            let s = lib::summarize(&units);
+            let total: usize = s.values().sum();
+            for (state, n) in &s {
+                println!(
+                    "{:<14} {:>4}  ({:.0}%)",
+                    state.as_str(),
+                    n,
+                    *n as f64 * 100.0 / total.max(1) as f64
+                );
             }
-            Some("list") => {
-                for e in store.events() {
-                    println!("{}\t{}\t{}\t{}", e.id, e.subject, e.timestamp, e.detail);
-                }
-            }
-            _ => usage(),
-        },
-        "stats" => {
-            println!("service-items: {}", store.service_item_count());
-            println!("events: {}", store.event_count());
+            println!("{:<14} {:>4}", "total", total);
+            ExitCode::SUCCESS
         }
         _ => usage(),
     }
-
-    if dirty {
-        if let Err(e) = store.save_to(&path) {
-            return fail(format!("cannot save {}: {e}", path.display()));
-        }
-    }
-    ExitCode::SUCCESS
 }

@@ -1,241 +1,268 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-service: service component model.
+//! SigmaOS-service: systemd service record model.
 //!
-//! Real implementation: service_items, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! - `systemctl list-units` table parsing → ServiceRecord list.
+//! - `systemctl show` Key=Value backend → structured ServiceRecord.
+//! - State classification (active/deactivating/failed/inactive) and
+//!   health summary.
+//!
+//! Env: SIGMAOS_SYSTEMCTL (default "systemctl").
 
 use std::collections::BTreeMap;
-use std::fmt;
+use std::process::Command;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ServiceItem {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-    pub detail: String,
+fn systemctl() -> String {
+    std::env::var("SIGMAOS_SYSTEMCTL").unwrap_or_else(|_| "systemctl".into())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
+fn run(args: &[&str]) -> Option<String> {
+    let out = Command::new(systemctl()).args(args).output().ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).to_string())
 }
 
-#[derive(Debug)]
-pub enum ServiceError {
-    EmptyServiceItemName,
-    DuplicateServiceItem(String),
-    EmptyEventSubject,
-    Io(std::io::Error),
-    CorruptLine(usize),
+/// High-level service state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ServiceState {
+    /// Active and running.
+    Active,
+    /// Active but not running (exited oneshot, etc.).
+    ActiveExit,
+    /// Transitioning to active.
+    Activating,
+    /// Transitioning to inactive.
+    Deactivating,
+    /// Failed.
+    Failed,
+    /// Inactive.
+    Inactive,
+    /// Maintenance / other.
+    Other,
 }
 
-impl fmt::Display for ServiceError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyServiceItemName => write!(f, "service_item name must not be empty"),
-            Self::DuplicateServiceItem(id) => write!(f, "duplicate service_item {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
-            Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
-        }
-    }
-}
-
-impl std::error::Error for ServiceError {}
-
-pub struct Service {
-    pub name: String,
-    service_items: BTreeMap<String, ServiceItem>,
-    events: BTreeMap<String, Event>,
-}
-
-impl Service {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            service_items: BTreeMap::new(),
-            events: BTreeMap::new(),
-        }
-    }
-
-    pub fn add_service_item(&mut self, item: ServiceItem) -> Result<(), ServiceError> {
-        if item.name.trim().is_empty() {
-            return Err(ServiceError::EmptyServiceItemName);
-        }
-        let id = item.id.clone();
-        if self.service_items.contains_key(&id) {
-            return Err(ServiceError::DuplicateServiceItem(id.clone()));
-        }
-        self.service_items.insert(id, item);
-        Ok(())
-    }
-
-    pub fn service_item_count(&self) -> usize {
-        self.service_items.len()
-    }
-
-    pub fn get_service_item(&self, id: &str) -> Option<&ServiceItem> {
-        self.service_items.get(id)
-    }
-
-    pub fn add_event(&mut self, event: Event) -> Result<(), ServiceError> {
-        if event.subject.trim().is_empty() {
-            return Err(ServiceError::EmptyEventSubject);
-        }
-        self.events.insert(event.id.clone(), event);
-        Ok(())
-    }
-
-    pub fn event_count(&self) -> usize {
-        self.events.len()
-    }
-
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-    /// Iterate all items in deterministic (id-sorted) order.
-    pub fn service_items(&self) -> impl Iterator<Item = &ServiceItem> {
-        self.service_items.values()
-    }
-
-    /// Iterate all events in deterministic (id-sorted) order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist items and events to `path` in a tab-separated text format.
-    /// Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for it in self.service_items.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&it.id),
-                flat(&it.name),
-                flat(&it.kind),
-                flat(&it.detail)
-            ));
-        }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
-    }
-
-    /// Load items and events previously written by `save_to`.
-    /// Missing files yield an empty store; malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, ServiceError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(ServiceError::Io(e)),
-        };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || ServiceError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_service_item(ServiceItem {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
+impl ServiceState {
+    /// Classify from ActiveState + SubState.
+    pub fn classify(active: &str, sub: &str) -> Self {
+        match (active, sub) {
+            ("active", "running") | ("active", "exited") | ("active", "listening") => {
+                if sub == "exited" {
+                    Self::ActiveExit
+                } else {
+                    Self::Active
                 }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
-                }
-                _ => return Err(bad()),
             }
+            ("activating", _) => Self::Activating,
+            ("deactivating", _) => Self::Deactivating,
+            ("failed", _) => Self::Failed,
+            ("inactive", _) => Self::Inactive,
+            _ => Self::Other,
         }
-        Ok(store)
     }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::ActiveExit => "active-exit",
+            Self::Activating => "activating",
+            Self::Deactivating => "deactivating",
+            Self::Failed => "failed",
+            Self::Inactive => "inactive",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// A parsed service record.
+#[derive(Debug, Clone, Default)]
+pub struct ServiceRecord {
+    pub unit: String,
+    pub description: String,
+    pub load_state: String,
+    pub active_state: String,
+    pub sub_state: String,
+    pub unit_file_state: String,
+    pub main_pid: u32,
+    pub exec_main_start_timestamp: u64,
+    pub exec_main_status: i64,
+    pub result: String,
+    pub restart: String,
+    pub memory_current: u64,
+    pub cpu_usage_nsec: u64,
+    pub tasks_current: u64,
+    pub fragment_path: String,
+}
+
+impl ServiceRecord {
+    /// High-level state.
+    pub fn state(&self) -> ServiceState {
+        ServiceState::classify(&self.active_state, &self.sub_state)
+    }
+    /// Whether the service is currently failed.
+    pub fn is_failed(&self) -> bool {
+        self.state() == ServiceState::Failed || self.active_state == "failed"
+    }
+    /// Memory in bytes (0 if unknown).
+    pub fn memory_bytes(&self) -> u64 {
+        self.memory_current
+    }
+}
+
+/// Parse `systemctl show` Key=Value output into a record.
+pub fn parse_show(unit: &str, text: &str) -> ServiceRecord {
+    let mut m: BTreeMap<String, String> = BTreeMap::new();
+    for line in text.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            m.insert(k.trim().to_string(), v.trim().to_string());
+        }
+    }
+    let get = |k: &str| m.get(k).cloned().unwrap_or_default();
+    let num = |k: &str| get(k).parse::<u64>().unwrap_or(0);
+    ServiceRecord {
+        unit: unit.to_string(),
+        description: get("Description"),
+        load_state: get("LoadState"),
+        active_state: get("ActiveState"),
+        sub_state: get("SubState"),
+        unit_file_state: get("UnitFileState"),
+        main_pid: num("MainPID") as u32,
+        exec_main_start_timestamp: num("ExecMainStartTimestamp"),
+        exec_main_status: get("ExecMainStatus").parse().unwrap_or(0),
+        result: get("Result"),
+        restart: get("Restart"),
+        memory_current: num("MemoryCurrent"),
+        cpu_usage_nsec: num("CPUUsageNSec"),
+        tasks_current: num("TasksCurrent"),
+        fragment_path: get("FragmentPath"),
+    }
+}
+
+/// Props to request for a full record.
+pub const RECORD_PROPS: &str = "Id,Description,LoadState,ActiveState,SubState,\
+     UnitFileState,MainPID,ExecMainStartTimestamp,ExecMainStatus,Result,Restart,\
+     MemoryCurrent,CPUUsageNSec,TasksCurrent,FragmentPath";
+
+/// Fetch a full record for one unit.
+pub fn show(unit: &str) -> Option<ServiceRecord> {
+    let text = run(&["show", unit, "-p", RECORD_PROPS])?;
+    Some(parse_show(unit, &text))
+}
+
+/// Parse `systemctl list-units` output (plain, no legend).
+/// Columns: UNIT LOAD ACTIVE SUB DESCRIPTION...
+pub fn parse_unit_list(text: &str) -> Vec<ServiceRecord> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim_start_matches('●').trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut it = line.split_whitespace();
+        let (Some(unit), Some(load), Some(active), Some(sub)) =
+            (it.next(), it.next(), it.next(), it.next())
+        else {
+            continue;
+        };
+        let description = it.collect::<Vec<_>>().join(" ");
+        let mut rec = ServiceRecord {
+            unit: unit.to_string(),
+            description,
+            load_state: load.to_string(),
+            active_state: active.to_string(),
+            sub_state: sub.to_string(),
+            ..Default::default()
+        };
+        // Fill remaining via show for accuracy when needed; list rows
+        // lack numeric props — leave defaults.
+        rec.unit_file_state = String::new();
+        out.push(rec);
+    }
+    out
+}
+
+/// Live unit list (`--type=service` by default; all types if `all`).
+pub fn list_units(all: bool) -> Vec<ServiceRecord> {
+    let mut args: Vec<&str> = vec!["list-units", "--no-legend", "--plain"];
+    if !all {
+        args.push("--type=service");
+    }
+    run(&args).map(|t| parse_unit_list(&t)).unwrap_or_default()
+}
+
+/// Summary counts by state.
+pub fn summarize(units: &[ServiceRecord]) -> BTreeMap<ServiceState, usize> {
+    let mut m = BTreeMap::new();
+    for u in units {
+        *m.entry(u.state()).or_insert(0) += 1;
+    }
+    m
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample_service_item(id: &str, name: &str) -> ServiceItem {
-        ServiceItem {
-            id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
-        }
+    #[test]
+    fn classify_states() {
+        assert_eq!(
+            ServiceState::classify("active", "running"),
+            ServiceState::Active
+        );
+        assert_eq!(
+            ServiceState::classify("active", "exited"),
+            ServiceState::ActiveExit
+        );
+        assert_eq!(
+            ServiceState::classify("activating", "start"),
+            ServiceState::Activating
+        );
+        assert_eq!(
+            ServiceState::classify("failed", "failed"),
+            ServiceState::Failed
+        );
+        assert_eq!(
+            ServiceState::classify("inactive", "dead"),
+            ServiceState::Inactive
+        );
     }
 
     #[test]
-    fn test_create() {
-        let m = Service::new("Service");
-        assert_eq!(m.name, "Service");
-        assert_eq!(m.service_item_count(), 0);
-        assert_eq!(m.event_count(), 0);
+    fn parse_list_table() {
+        let text = "dbus.service loaded active running D-Bus System Message Bus\n\
+                    cron.service loaded inactive dead Regular background program\n";
+        let units = parse_unit_list(text);
+        assert_eq!(units.len(), 2);
+        assert_eq!(units[0].unit, "dbus.service");
+        assert_eq!(units[0].description, "D-Bus System Message Bus");
+        assert_eq!(units[1].active_state, "inactive");
+        assert_eq!(units[1].state(), ServiceState::Inactive);
     }
 
     #[test]
-    fn test_add_service_item() {
-        let mut m = Service::new("Service");
-        m.add_service_item(sample_service_item("a1", "Alpha"))
-            .unwrap();
-        assert_eq!(m.service_item_count(), 1);
-        assert!(m.get_service_item("a1").is_some());
+    fn parse_show_record() {
+        let text = "Id=dbus.service\nDescription=D-Bus System Message Bus\n\
+                    LoadState=loaded\nActiveState=active\nSubState=running\n\
+                    UnitFileState=enabled\nMainPID=951\nExecMainStatus=0\n\
+                    Result=success\nRestart=no\nMemoryCurrent=4395008\n\
+                    CPUUsageNSec=12345\nTasksCurrent=1\n\
+                    FragmentPath=/usr/lib/systemd/system/dbus.service\n";
+        let r = parse_show("dbus.service", text);
+        assert_eq!(r.main_pid, 951);
+        assert_eq!(r.memory_current, 4395008);
+        assert_eq!(r.state(), ServiceState::Active);
+        assert!(!r.is_failed());
+        assert_eq!(r.fragment_path, "/usr/lib/systemd/system/dbus.service");
     }
 
     #[test]
-    fn test_empty_name_rejected() {
-        let mut m = Service::new("Service");
-        assert!(m.add_service_item(sample_service_item("x", "   ")).is_err());
-    }
-
-    #[test]
-    fn test_duplicate_rejected() {
-        let mut m = Service::new("Service");
-        m.add_service_item(sample_service_item("x", "One")).unwrap();
-        assert!(m.add_service_item(sample_service_item("x", "Two")).is_err());
-    }
-
-    #[test]
-    fn test_event_validation() {
-        let mut m = Service::new("Service");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
-        };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
-        };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
+    fn summarize_counts() {
+        let units = parse_unit_list(
+            "a.service loaded active running A\n\
+             b.service loaded failed failed B\n\
+             c.service loaded inactive dead C\n",
+        );
+        let s = summarize(&units);
+        assert_eq!(s[&ServiceState::Active], 1);
+        assert_eq!(s[&ServiceState::Failed], 1);
+        assert_eq!(s[&ServiceState::Inactive], 1);
     }
 }
