@@ -1,6 +1,6 @@
 # SigmaOS-service Component Wiki
 
-Service component for SigmaOS
+systemd service record model
 
 ## Component contract
 
