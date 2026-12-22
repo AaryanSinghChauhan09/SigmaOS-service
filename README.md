@@ -1,6 +1,6 @@
 # SigmaOS-service
 
-- **Description:** Service component for SigmaOS
+- **Description:** systemd service record model
 - **Language:** rust · **Maturity:** Implemented
 - **Implementation:** Rust crate — 2 source file(s), ~349 non-empty LOC
 - **Tests:** `tests/` present
