@@ -4,7 +4,7 @@ systemd service record model
 
 ## Component contract
 
-- **Provides:** component
+- **Provides:** `sigmaos-service`
 - **Depends on:** SigmaOS-system
 - **Maturity:** Implemented
 - **Language:** rust
